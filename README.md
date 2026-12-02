@@ -42,8 +42,16 @@ Pass either the full Drive URL or just the file ID.
 - For PDF: headless Chromium (installed by `playwright install chromium`)
 - The file must be **publicly viewable** (shared link, "Anyone with the link can view") — this tool bypasses the download restriction, not the view permission
 
+## Legal
+
+This tool only works on files you have **view permission** for — it does not bypass authentication. Use only on files you own or have explicit permission to access. Respect copyright and the file owner's intent.
+
 ## Notes
 
 - Output quality matches what the Drive viewer renders (800–1600px wide PNG per page). Not lossless original quality, but visually identical for typical documents.
 - The `viewer/img` session token is tied to the Playwright browser session, so the entire download runs in one browser context.
 - Tested on Ubuntu 22.04 (Hetzner CX33) and Windows 11.
+
+## License
+
+MIT
