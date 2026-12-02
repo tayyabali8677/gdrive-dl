@@ -5,34 +5,29 @@ gdrive_dl.py — Google Drive restricted file downloader
 Bypasses Google Drive download restrictions for files you can VIEW but not download.
 
 Works for:
-  - PDFs / documents  → Playwright intercepts viewer/img page images → img2pdf
+  - PDFs / documents  → Playwright intercepts viewer/img page images at max res → OCR → searchable PDF
   - Videos            → yt-dlp extracts direct stream URL
+
+The original PDF never reaches the browser (Google renders server-side).
+Best achievable: max-resolution PNG pages + OCR text layer = searchable PDF.
 
 Requirements:
   pip install playwright img2pdf yt-dlp
   playwright install chromium
-  playwright install-deps chromium  # Linux only
+  playwright install-deps chromium        # Linux only
+  apt install ocrmypdf tesseract-ocr      # Linux, for searchable output
+  brew install ocrmypdf                   # macOS
 
 Usage:
-  python3 gdrive_dl.py <drive_url_or_file_id> [output_path]
+  python3 gdrive_dl.py <drive_url_or_file_id> [output.pdf]
+  python3 gdrive_dl.py FILE_ID output.pdf --no-ocr   # skip OCR, faster
 
 Examples:
   python3 gdrive_dl.py https://drive.google.com/file/d/1abc.../view
   python3 gdrive_dl.py 1DrJ7MDSt_1O3E2vLlEXttmkt72zL0RuE /tmp/output.pdf
-  python3 gdrive_dl.py https://drive.google.com/file/d/1Fvideo.../view myvideo.mp4
-
-How it works (PDF):
-  Google Drive's PDF viewer renders each page as a PNG served from
-  `drive.google.com/viewer/img?id=...&page=N`. Playwright opens the preview
-  page in a headless browser, intercepts all these image responses, then
-  img2pdf stitches them into a proper PDF.
-
-How it works (video):
-  yt-dlp finds the internal videoplayback streaming URL that Google uses
-  regardless of the download restriction flag.
 """
 
-import asyncio, os, re, sys, subprocess, tempfile
+import asyncio, os, re, sys, subprocess, shutil, tempfile
 
 
 def extract_file_id(arg: str) -> str | None:
@@ -45,9 +40,8 @@ def extract_file_id(arg: str) -> str | None:
 
 
 def try_yt_dlp(file_id: str, out_path: str) -> tuple[bool, str | None]:
-    """Try yt-dlp — works for video files."""
     url = f"https://drive.google.com/file/d/{file_id}/view"
-    print(f"[yt-dlp] Trying {url}")
+    print(f"[yt-dlp] {url}")
     r = subprocess.run(
         ["yt-dlp", "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best",
          "--merge-output-format", "mp4", "-o", out_path, url],
@@ -58,13 +52,13 @@ def try_yt_dlp(file_id: str, out_path: str) -> tuple[bool, str | None]:
     return False, r.stderr[-300:].strip()
 
 
-async def playwright_pdf(file_id: str, out_path: str) -> tuple[bool, str]:
+async def fetch_pages_playwright(file_id: str) -> tuple[dict[int, bytes], int]:
     """
-    Download PDF via Playwright by intercepting viewer/img image responses.
-    Drive serves each PDF page as PNG from /viewer/img?id=...&page=N.
+    Open Drive preview in headless Chrome, intercept all viewer/img responses.
+    Returns {page_num: png_bytes} and total page count.
+    Pages are requested at w=3200 (Drive's maximum resolution).
     """
     from playwright.async_api import async_playwright
-    import img2pdf
 
     page_data: dict[int, bytes] = {}
     total_pages: list[int | None] = [None]
@@ -96,12 +90,9 @@ async def playwright_pdf(file_id: str, out_path: str) -> tuple[bool, str]:
                         print(f"[viewer] {total_pages[0]} pages in document")
                 except Exception:
                     pass
-
             elif "viewer/img" in url:
                 m_page = re.search(r'[?&]page=(\d+)', url)
                 pnum = int(m_page.group(1)) if m_page else -1
-
-                # Extract base id + session params for later direct fetches
                 if not base_img_id:
                     m_id = re.search(r'[?&]id=([^&]+)', url)
                     if m_id:
@@ -110,7 +101,6 @@ async def playwright_pdf(file_id: str, out_path: str) -> tuple[bool, str]:
                             m_p = re.search(rf'[?&]{param}=([^&]+)', url)
                             if m_p:
                                 extra_params.append(f"{param}={m_p.group(1)}")
-
                 try:
                     body = await resp.body()
                     if body and len(body) > 1_000:
@@ -123,47 +113,48 @@ async def playwright_pdf(file_id: str, out_path: str) -> tuple[bool, str]:
         page = await context.new_page()
 
         viewer_url = f"https://drive.google.com/file/d/{file_id}/preview"
-        print(f"[browser] Opening {viewer_url}")
+        print(f"[browser] {viewer_url}")
         try:
             await page.goto(viewer_url, wait_until="domcontentloaded", timeout=30_000)
         except Exception:
             pass
         await asyncio.sleep(4)
 
-        # Scroll to trigger lazy-loaded pages
         for _ in range(30):
             await page.keyboard.press("ArrowDown")
             await asyncio.sleep(0.2)
         await asyncio.sleep(2)
 
         total = total_pages[0] or (max(page_data.keys(), default=-1) + 1)
-        print(f"[viewer] captured {len(page_data)}/{total} pages")
+        print(f"[viewer] captured {len(page_data)}/{total} at default res — re-fetching at 3200px")
 
-        # Fetch any missing pages via direct request (reuses browser session cookies)
+        # Re-fetch ALL pages at maximum resolution (w=3200)
         if base_img_id and total > 0:
             ep = "&".join(extra_params)
             for pn in range(total):
-                if pn not in page_data:
-                    img_url = (
-                        f"https://drive.google.com/viewer/img"
-                        f"?id={base_img_id[0]}&{ep}"
-                        f"&auditContext=forDisplay&page={pn}&w=1600"
-                    )
-                    try:
-                        resp = await page.request.get(img_url)
-                        body = await resp.body()
-                        if body and len(body) > 1_000:
-                            page_data[pn] = body
-                            print(f"[direct] page {pn}: {resp.status} {len(body):,}b")
-                    except Exception as e:
-                        print(f"[direct] page {pn} error: {e}")
+                img_url = (
+                    f"https://drive.google.com/viewer/img"
+                    f"?id={base_img_id[0]}&{ep}"
+                    f"&auditContext=forDisplay&page={pn}&w=3200"
+                )
+                try:
+                    resp = await page.request.get(img_url)
+                    body = await resp.body()
+                    if body and len(body) > 1_000:
+                        page_data[pn] = body
+                        print(f"[hires] page {pn}: {resp.status} {len(body):,}b")
+                except Exception as e:
+                    print(f"[hires] page {pn} error: {e}")
 
         await browser.close()
 
-    if not page_data:
-        return False, "No page images captured from viewer"
+    return page_data, total_pages[0] or len(page_data)
 
-    # Stitch into PDF
+
+def stitch_and_ocr(page_data: dict[int, bytes], out_path: str, run_ocr: bool) -> str:
+    """Save page PNGs, stitch into PDF with img2pdf, optionally run ocrmypdf."""
+    import img2pdf
+
     tmp_dir = tempfile.mkdtemp(prefix="gdrive_dl_")
     img_files = []
     for pn in sorted(page_data.keys()):
@@ -175,20 +166,47 @@ async def playwright_pdf(file_id: str, out_path: str) -> tuple[bool, str]:
         img_files.append(fpath)
 
     final_path = out_path if out_path.endswith(".pdf") else out_path + ".pdf"
-    with open(final_path, "wb") as f:
+    image_pdf = final_path if not run_ocr else os.path.join(tmp_dir, "image_only.pdf")
+
+    with open(image_pdf, "wb") as f:
         f.write(img2pdf.convert(sorted(img_files)))
+    print(f"[img2pdf] image PDF: {os.path.getsize(image_pdf):,}b")
 
     for f in img_files:
         try:
             os.remove(f)
         except Exception:
             pass
+
+    if run_ocr and shutil.which("ocrmypdf"):
+        print("[ocr] running ocrmypdf — adding searchable text layer...")
+        r = subprocess.run(
+            ["ocrmypdf",
+             "--skip-text",        # skip pages that already have text
+             "--optimize", "1",    # light compression
+             "--output-type", "pdf",
+             image_pdf, final_path],
+            capture_output=True, text=True, timeout=300
+        )
+        if r.returncode == 0 and os.path.exists(final_path):
+            print(f"[ocr] done: {os.path.getsize(final_path):,}b")
+        else:
+            print(f"[ocr] failed ({r.stderr[-200:]}), keeping image-only PDF")
+            if image_pdf != final_path:
+                import shutil as _sh
+                _sh.copy2(image_pdf, final_path)
+    elif run_ocr:
+        print("[ocr] ocrmypdf not found — keeping image-only PDF (install: apt install ocrmypdf)")
+        if image_pdf != final_path:
+            import shutil as _sh
+            _sh.copy2(image_pdf, final_path)
+
     try:
         os.rmdir(tmp_dir)
     except Exception:
         pass
 
-    return True, final_path
+    return final_path
 
 
 def main():
@@ -196,16 +214,22 @@ def main():
         print(__doc__)
         sys.exit(1)
 
-    arg = sys.argv[1]
-    file_id = extract_file_id(arg)
+    args = sys.argv[1:]
+    no_ocr = "--no-ocr" in args
+    args = [a for a in args if not a.startswith("--")]
+
+    file_id = extract_file_id(args[0])
     if not file_id:
-        print(f"ERROR: cannot extract file ID from: {arg}")
+        print(f"ERROR: cannot extract file ID from: {args[0]}")
         sys.exit(1)
 
     default_out = os.path.join(os.getcwd(), f"gdrive_{file_id[:12]}")
-    out = sys.argv[2] if len(sys.argv) > 2 else default_out
+    out = args[1] if len(args) > 1 else default_out
+    run_ocr = not no_ocr
+
     print(f"File ID : {file_id}")
     print(f"Output  : {out}")
+    print(f"OCR     : {'yes (searchable PDF)' if run_ocr else 'no (image PDF)'}")
 
     # 1. Try yt-dlp (video path)
     video_out = out if out.endswith(".mp4") else out + ".mp4"
@@ -215,16 +239,21 @@ def main():
         print(f"\nSaved: {video_out} ({size:,} bytes)")
         return
 
-    print(f"[yt-dlp] skipped/failed — trying PDF viewer path")
+    print("[yt-dlp] not a video or failed — using PDF viewer path")
 
-    # 2. Playwright PDF path
-    ok, result = asyncio.run(playwright_pdf(file_id, out))
-    if ok:
-        size = os.path.getsize(result)
-        print(f"\nSaved: {result} ({size:,} bytes)")
-    else:
-        print(f"\nFailed: {result}")
+    # 2. Playwright high-res + OCR path
+    page_data, total = asyncio.run(fetch_pages_playwright(file_id))
+    if not page_data:
+        print("ERROR: no page images captured")
         sys.exit(1)
+
+    result = stitch_and_ocr(page_data, out, run_ocr)
+    size = os.path.getsize(result)
+    print(f"\nSaved: {result} ({size:,} bytes, {total} pages)")
+    if run_ocr and shutil.which("ocrmypdf"):
+        print("Text is searchable and copy-pasteable.")
+    else:
+        print("Image-only PDF. Install ocrmypdf for a searchable version.")
 
 
 if __name__ == "__main__":
