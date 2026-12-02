@@ -1,57 +1,182 @@
 # gdrive-dl
 
-Download Google Drive files that have **download restrictions** enabled — files you can view in the browser but can't download.
+<p align="center">
+  <img src="https://img.shields.io/badge/python-3.11+-blue?style=flat-square&logo=python&logoColor=white" />
+  <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" />
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey?style=flat-square" />
+  <img src="https://img.shields.io/badge/powered%20by-Playwright-45ba4b?style=flat-square" />
+</p>
+
+<p align="center">
+  Download Google Drive files that have <strong>download restrictions</strong> enabled —<br>
+  files you can view in the browser but can't save.
+</p>
+
+---
 
 ## How It Works
 
-**PDFs / Documents:**  
-Google Drive's PDF viewer renders each page as a PNG image served from `drive.google.com/viewer/img?id=...&page=N`. This tool opens the preview page in a headless Chromium browser (via Playwright), intercepts all those image responses, then stitches them back into a proper PDF using `img2pdf`.
+Google Drive's download restriction is enforced **server-side** — the original PDF bytes never reach your browser. Instead, Drive renders each page as a PNG image and streams only screenshots to the viewer.
 
-**Videos:**  
-`yt-dlp` extracts the internal `videoplayback` streaming URL that Google uses regardless of the download restriction flag.
+`gdrive-dl` works with this, not against it:
 
-## Install
+```
+Drive viewer URL
+      │
+      ▼
+Headless Chromium (Playwright)
+      │  intercepts viewer/img responses
+      ▼
+PNG pages at max resolution (3200px wide)
+      │
+      ├─► img2pdf → image PDF  (--no-ocr, fast)
+      │
+      └─► img2pdf → ocrmypdf → searchable PDF  (default, adds text layer)
+```
+
+For **videos**, `yt-dlp` extracts Google's internal `videoplayback` stream URL, which bypasses the download restriction entirely and gives you the original quality file.
+
+---
+
+## Features
+
+| Feature | Details |
+|---|---|
+| **PDFs & documents** | Intercepts viewer page images at maximum resolution (3200px) |
+| **Videos** | Full original quality via yt-dlp stream extraction |
+| **Searchable output** | OCR text layer added via `ocrmypdf` — copy, paste, search |
+| **Fast mode** | `--no-ocr` flag skips OCR for quick downloads |
+| **Auto-detection** | Tries video path first, falls back to PDF viewer path |
+| **Any file ID format** | Accepts full Drive URLs or bare file IDs |
+
+---
+
+## Requirements
+
+### Python packages
 
 ```bash
 pip install playwright img2pdf yt-dlp
+```
+
+### Chromium (for PDFs)
+
+```bash
 playwright install chromium
 
-# Linux only (installs libnspr4, libnss3, etc.):
+# Linux only — installs libnspr4, libnss3 and other system deps:
 playwright install-deps chromium
 ```
+
+### OCR (optional, for searchable PDFs)
+
+```bash
+# Ubuntu / Debian
+sudo apt install ocrmypdf tesseract-ocr
+
+# macOS
+brew install ocrmypdf
+
+# Windows
+pip install ocrmypdf   # then install Tesseract: https://github.com/UB-Mannheim/tesseract/wiki
+```
+
+> OCR is completely optional. Skip it with `--no-ocr` if you just need the pages quickly.
+
+---
 
 ## Usage
 
 ```bash
-# PDF / document (download-restricted)
-python3 gdrive_dl.py https://drive.google.com/file/d/FILE_ID/view
-
-# With custom output path
-python3 gdrive_dl.py FILE_ID /path/to/output.pdf
-
-# Video
-python3 gdrive_dl.py https://drive.google.com/file/d/VIDEO_FILE_ID/view myvideo.mp4
+python3 gdrive_dl.py <drive_url_or_file_id> [output_path] [--no-ocr]
 ```
 
-Pass either the full Drive URL or just the file ID.
+### Examples
 
-## Requirements
+```bash
+# Download a restricted PDF (searchable output, default)
+python3 gdrive_dl.py https://drive.google.com/file/d/1DrJ7MDSt.../view
 
-- Python 3.11+
-- `playwright`, `img2pdf`, `yt-dlp` (see `requirements.txt`)
-- For PDF: headless Chromium (installed by `playwright install chromium`)
-- The file must be **publicly viewable** (shared link, "Anyone with the link can view") — this tool bypasses the download restriction, not the view permission
+# Download to a specific path
+python3 gdrive_dl.py 1DrJ7MDSt_1O3E2vLlEXttmkt72zL0RuE /path/to/output.pdf
+
+# Skip OCR — faster, image-only PDF
+python3 gdrive_dl.py 1DrJ7MDSt_1O3E2vLlEXttmkt72zL0RuE output.pdf --no-ocr
+
+# Download a restricted video
+python3 gdrive_dl.py https://drive.google.com/file/d/1Fvideo.../view myvideo.mp4
+```
+
+Both full Drive share URLs and bare file IDs are accepted:
+
+```
+https://drive.google.com/file/d/FILE_ID/view?usp=sharing  ✓
+https://drive.google.com/file/d/FILE_ID/view               ✓
+FILE_ID                                                     ✓
+```
+
+---
+
+## Output comparison
+
+| | `--no-ocr` (fast) | default (searchable) |
+|---|---|---|
+| Format | Image PDF | Image PDF + text layer |
+| Searchable | ✗ | ✓ |
+| Copy-paste text | ✗ | ✓ |
+| Page resolution | 3200px wide | 3200px wide |
+| Speed | ~10s / page | ~20–30s / page |
+| Requires | Playwright + Chromium | + ocrmypdf + Tesseract |
+
+The output is raster (screenshots stitched into a PDF), not the original vector/text PDF. This is unavoidable — the original file never leaves Google's servers.
+
+---
+
+## Installation (all-in-one)
+
+```bash
+git clone https://github.com/tayyabali8677/gdrive-dl.git
+cd gdrive-dl
+pip install -r requirements.txt
+playwright install chromium
+playwright install-deps chromium  # Linux only
+sudo apt install ocrmypdf tesseract-ocr  # Linux, for searchable output
+```
+
+---
+
+## Running on a server (Linux VPS / Hetzner / EC2)
+
+Playwright runs headless with no display needed. All the extra flags (`--no-sandbox`, `--disable-gpu`, etc.) are already set in the script.
+
+```bash
+# Install deps on a fresh Ubuntu server
+sudo apt update
+sudo apt install -y python3-pip ocrmypdf tesseract-ocr
+pip3 install playwright img2pdf yt-dlp --break-system-packages
+playwright install chromium
+playwright install-deps chromium
+
+python3 gdrive_dl.py FILE_ID /output/file.pdf
+```
+
+---
+
+## Limitations
+
+- **View permission required** — the file must be publicly shared ("Anyone with the link can view"). This tool bypasses the download restriction, not the view permission.
+- **Raster output for PDFs** — pages are high-resolution screenshots, not the original vector PDF. Text is recoverable via OCR but won't be pixel-perfect.
+- **Language support for OCR** — Tesseract defaults to English. For other languages, install the language pack (e.g. `tesseract-ocr-ara` for Arabic) and pass `--language` to ocrmypdf.
+- **Google Drive viewer session** — the viewer/img session token is temporary and tied to a single Playwright run. The whole download must complete in one session.
+
+---
 
 ## Legal
 
-This tool only works on files you have **view permission** for — it does not bypass authentication. Use only on files you own or have explicit permission to access. Respect copyright and the file owner's intent.
+This tool only works on files you have **view permission** for. It does not bypass authentication or access controls. Use only on files you own or have explicit permission to access. Respect copyright and the file owner's intent.
 
-## Notes
-
-- Output quality matches what the Drive viewer renders (800–1600px wide PNG per page). Not lossless original quality, but visually identical for typical documents.
-- The `viewer/img` session token is tied to the Playwright browser session, so the entire download runs in one browser context.
-- Tested on Ubuntu 22.04 (Hetzner CX33) and Windows 11.
+---
 
 ## License
 
-MIT
+[MIT](LICENSE) © Muhammad Tayyab Ali
