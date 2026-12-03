@@ -8,8 +8,9 @@
 </p>
 
 <p align="center">
-  Download Google Drive files that have <strong>download restrictions</strong> enabled —<br>
-  files you can view in the browser but can't save.
+  Two tools in one:<br>
+  <strong>gdrive_dl.py</strong> — download Drive-restricted files to local disk<br>
+  <strong>url_to_drive.py</strong> — copy any URL directly into Google Drive (server-to-server, nothing touches your machine)
 </p>
 
 ---
@@ -174,6 +175,79 @@ python3 gdrive_dl.py FILE_ID /output/file.pdf
 ## Legal
 
 This tool only works on files you have **view permission** for. It does not bypass authentication or access controls. Use only on files you own or have explicit permission to access. Respect copyright and the file owner's intent.
+
+---
+
+## URL → Drive (server-to-server copy)
+
+`url_to_drive.py` takes any public URL and has Google's own servers fetch it and write it straight to your Drive. Zero bytes pass through your machine — no download, no upload.
+
+### How it works
+
+```
+Your machine
+    │  POST { url, folder }
+    ▼
+Google Apps Script (runs on Google's servers)
+    │  UrlFetchApp.fetch(url)  ←  fetches directly
+    ▼
+Google Drive
+    └─ file saved in your chosen folder
+```
+
+### One-time setup
+
+1. Go to [script.google.com](https://script.google.com) → **New project**
+2. Paste the contents of [`appsscript/Code.gs`](appsscript/Code.gs) → save
+3. **Deploy → New deployment → Web App**
+   - Execute as: **Me**
+   - Who has access: **Anyone**
+4. Copy the `/exec` URL and export it:
+   ```bash
+   export GDRIVE_SCRIPT_URL="https://script.google.com/macros/s/AKfyc.../exec"
+   ```
+
+### Usage
+
+```bash
+python3 url_to_drive.py <url> [--folder FOLDER] [--filename NAME]
+```
+
+```bash
+# Copy a PDF to Drive root
+python3 url_to_drive.py https://example.com/report.pdf
+
+# Copy to a named folder
+python3 url_to_drive.py https://example.com/data.zip --folder MyFolder
+
+# Override the filename
+python3 url_to_drive.py https://cdn.example.com/archive.zip --filename notes.zip --folder Books
+
+# Pass the script URL inline (no env var needed)
+python3 url_to_drive.py https://example.com/file.pdf --script-url https://script.google.com/macros/s/.../exec
+```
+
+### Output
+
+```
+URL    : https://example.com/report.pdf
+Folder : (root)
+Sending to Google Apps Script...
+
+Saved to Drive:
+  Name   : report.pdf
+  Folder : My Drive
+  Size   : 1,234.5 KB
+  URL    : https://drive.google.com/file/d/1abc.../view
+  ID     : 1abc...
+```
+
+### Notes
+
+- **50 MB limit** — Apps Script's `UrlFetchApp` enforces a 50 MB response cap
+- The URL must be publicly accessible (no login required on the remote server)
+- The folder can be a Drive folder ID, a folder name, or omitted for root
+- If the folder name doesn't exist it is created automatically
 
 ---
 
